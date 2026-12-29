@@ -486,10 +486,15 @@ static void gfx_update_frame_rate_counter(void)
 	}
 }
 
-void gfx_swap(void)
+void gfx_sync_viewport_if_dirty(void)
 {
 	if (atomic_load(&viewport_scale_dirty))
 		gfx_update_screen_scale();
+}
+
+void gfx_swap(void)
+{
+	gfx_sync_viewport_if_dirty();
 
 	int display_w = 0, display_h = 0;
 	SDL_GL_GetDrawableSize(sdl.window, &display_w, &display_h);

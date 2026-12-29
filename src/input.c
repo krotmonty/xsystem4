@@ -199,7 +199,7 @@ static float scroll_gesture_y;
 
 static _Atomic bool android_skip_toggle = false;
 static _Atomic bool android_logical_click_active = false;
-static _Atomic bool android_logical_click_release_pending = false;
+static _Atomic bool android_input_reset_pending = false;
 static _Atomic int android_logical_click_x = 0;
 static _Atomic int android_logical_click_y = 0;
 
@@ -236,12 +236,17 @@ void input_send_android_logical_click(int lx, int ly, bool pressed)
 	if (pressed) {
 		atomic_store(&android_logical_click_x, lx);
 		atomic_store(&android_logical_click_y, ly);
-		atomic_store(&android_logical_click_release_pending, false);
 		atomic_store(&android_logical_click_active, true);
 	} else {
 		atomic_store(&android_logical_click_active, false);
-		atomic_store(&android_logical_click_release_pending, true);
 	}
+}
+
+void input_reset_android_state(void)
+{
+	atomic_store(&android_skip_toggle, false);
+	atomic_store(&android_logical_click_active, false);
+	atomic_store(&android_input_reset_pending, true);
 }
 
 static enum sact_keycode sdl_to_sact_button(int button)
@@ -257,6 +262,9 @@ static enum sact_keycode sdl_to_sact_button(int button)
 bool key_is_down(enum sact_keycode code)
 {
 	if (code < 0 || code >= VK_NR_KEYCODES) {
+		return false;
+	}
+	if (atomic_load(&android_input_reset_pending)) {
 		return false;
 	}
 	if (code == VK_CONTROL && atomic_load(&android_skip_toggle)) {
@@ -620,14 +628,36 @@ void clear_key_handler(void)
 	key_handler = NULL;
 }
 
+static void input_reset_state_on_sdl_thread(void)
+{
+	key_clear_flag(false);
+	deferred_synthetic_mouse_event.timestamp = 0;
+	long_touch_start_timestamp = 0;
+	scroll_gesture_y = -1.0f;
+	wheel_dir = 0;
+#ifdef __ANDROID__
+	while (!STAILQ_EMPTY(&deferred_keyevent_queue)) {
+		struct deferred_keyevent *ev = STAILQ_FIRST(&deferred_keyevent_queue);
+		STAILQ_REMOVE_HEAD(&deferred_keyevent_queue, entry);
+		free(ev);
+	}
+#endif
+}
+
+static void input_reset_all_on_sdl_thread(void)
+{
+	atomic_store(&android_skip_toggle, false);
+	atomic_store(&android_logical_click_active, false);
+	atomic_store(&android_input_reset_pending, false);
+	input_reset_state_on_sdl_thread();
+}
+
 static void fire_deferred_events(void)
 {
 	uint32_t now = SDL_GetTicks();
 
-	if (atomic_load(&android_logical_click_active)) {
-		key_state[VK_LBUTTON] = true;
-	} else if (atomic_exchange(&android_logical_click_release_pending, false)) {
-		key_state[VK_LBUTTON] = false;
+	if (atomic_exchange(&android_input_reset_pending, false)) {
+		input_reset_state_on_sdl_thread();
 	}
 
 	// Flush the deferred mouse button event if it's older than 50ms.
@@ -678,12 +708,16 @@ static void handle_window_event(SDL_Event *e)
 	case SDL_WINDOWEVENT_FOCUS_GAINED:
 		keyboard_focus = true;
 		textmap_invalidate();
+		scene_dirty();
 		break;
 	case SDL_WINDOWEVENT_FOCUS_LOST:
 		keyboard_focus = false;
+		input_reset_all_on_sdl_thread();
 		break;
 	case SDL_WINDOWEVENT_SIZE_CHANGED:
 		gfx_update_screen_scale();
+		textmap_invalidate();
+		scene_dirty();
 		gfx_swap();
 		break;
 	case SDL_WINDOWEVENT_MINIMIZED:
@@ -721,11 +755,13 @@ void handle_events(void)
 			handle_window_event(&e);
 			break;
 		case SDL_APP_WILLENTERBACKGROUND:
+			input_reset_all_on_sdl_thread();
 			spatial_ipc_clear();
 			textmap_invalidate();
 			break;
 		case SDL_APP_DIDENTERFOREGROUND:
 			textmap_invalidate();
+			scene_dirty();
 			gfx_swap();
 			break;
 		case SDL_KEYDOWN:

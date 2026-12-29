@@ -160,5 +160,6 @@ void input_set_android_skip_toggle(bool enabled);
 void input_send_android_wheel(int delta);
 void input_send_android_right_click(bool pressed);
 void input_send_android_logical_click(int lx, int ly, bool pressed);
+void input_reset_android_state(void);
 
 #endif /* SYSTEM4_INPUT_H */

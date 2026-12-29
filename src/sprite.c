@@ -869,6 +869,8 @@ void textmap_end(void)
 		return;
 	spatial_collecting = false;
 
+	gfx_sync_viewport_if_dirty();
+
 	int lw = sdl.w ? sdl.w : config.view_width;
 	int lh = sdl.h ? sdl.h : config.view_height;
 	int dw = 0, dh = 0;
@@ -898,14 +900,14 @@ void textmap_end(void)
 
 	if (spatial_last_valid && fp == spatial_last_hash)
 		return;
-	spatial_last_valid = true;
-	spatial_last_hash = fp;
 
 	if (spatial_nr_lines == 0) {
 		if (spatial_sent_nonempty) {
 			spatial_ipc_clear();
 			spatial_sent_nonempty = false;
 		}
+		spatial_last_valid = true;
+		spatial_last_hash = fp;
 		return;
 	}
 
@@ -933,6 +935,8 @@ void textmap_end(void)
 	free(json);
 
 	spatial_ipc_publish(ndjson);
+	spatial_last_valid = true;
+	spatial_last_hash = fp;
 	spatial_sent_nonempty = true;
 }
 

@@ -62,6 +62,15 @@ Java_io_github_kichikuou_xsystem4_XSystem4Native_nativeSetPortraitTopAlign(
 }
 
 JNIEXPORT void JNICALL
+Java_io_github_kichikuou_xsystem4_XSystem4Native_nativeResetInputState(
+	JNIEnv *env, jclass clazz)
+{
+	(void)env;
+	(void)clazz;
+	input_reset_android_state();
+}
+
+JNIEXPORT void JNICALL
 Java_io_github_kichikuou_xsystem4_XSystem4Native_nativeSpatialClear(
 	JNIEnv *env, jclass clazz)
 {

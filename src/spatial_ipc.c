@@ -7,8 +7,7 @@
 
 #include "spatial_ipc.h"
 
-static _Atomic int ipc_surface_origin_x = 0;
-static _Atomic int ipc_surface_origin_y = 0;
+static _Atomic uint64_t ipc_surface_origin = 0;
 static _Atomic uint64_t ipc_connect_gen = 0;
 
 uint64_t spatial_ipc_connect_gen(void)
@@ -18,17 +17,32 @@ uint64_t spatial_ipc_connect_gen(void)
 
 void spatial_ipc_set_surface_origin(int x, int y)
 {
-	atomic_store(&ipc_surface_origin_x, x);
-	atomic_store(&ipc_surface_origin_y, y);
+	uint64_t packed = ((uint64_t)(uint32_t)x << 32) | (uint64_t)(uint32_t)y;
+	atomic_store(&ipc_surface_origin, packed);
 }
 
 void spatial_ipc_get_surface_origin(int *x, int *y)
 {
+	uint64_t packed = atomic_load(&ipc_surface_origin);
 	if (x)
-		*x = atomic_load(&ipc_surface_origin_x);
+		*x = (int)(int32_t)(uint32_t)(packed >> 32);
 	if (y)
-		*y = atomic_load(&ipc_surface_origin_y);
+		*y = (int)(int32_t)(uint32_t)(packed & 0xffffffffU);
 }
+
+#if (defined(_WIN32) && !defined(__EMSCRIPTEN__)) || defined(__ANDROID__)
+static char *dup_cstr(const char *src)
+{
+	if (!src)
+		return NULL;
+	size_t len = strlen(src);
+	char *copy = malloc(len + 1);
+	if (!copy)
+		return NULL;
+	memcpy(copy, src, len + 1);
+	return copy;
+}
+#endif
 
 #if defined(_WIN32) && !defined(__EMSCRIPTEN__)
 
@@ -62,6 +76,7 @@ static bool ipc_atexit_registered;
 static HANDLE ipc_thread;
 static SOCKET ipc_sock = INVALID_SOCKET;
 static char *ipc_pending_line;
+static char *ipc_last_frame;
 static int ipc_port = SPATIAL_IPC_DEFAULT_PORT;
 static volatile LONG64 ipc_seq;
 
@@ -249,6 +264,9 @@ static DWORD WINAPI sender_thread_proc(LPVOID arg)
 			if (s != INVALID_SOCKET) {
 				ipc_sock = s;
 				atomic_fetch_add(&ipc_connect_gen, 1);
+				if (!ipc_pending_line && ipc_last_frame) {
+					ipc_pending_line = dup_cstr(ipc_last_frame);
+				}
 			} else if (!ipc_shutting_down) {
 				next_connect_ms = now_ms() + SPATIAL_IPC_RECONNECT_MS;
 			}
@@ -293,9 +311,12 @@ static DWORD WINAPI sender_thread_proc(LPVOID arg)
 		ipc_sock = INVALID_SOCKET;
 	}
 	char *leftover = ipc_pending_line;
+	char *last_copy = ipc_last_frame;
 	ipc_pending_line = NULL;
+	ipc_last_frame = NULL;
 	LeaveCriticalSection(&ipc_lock);
 	free(leftover);
+	free(last_copy);
 	return 0;
 }
 
@@ -329,6 +350,7 @@ void spatial_ipc_init(void)
 	ipc_shutting_down = false;
 	ipc_sock = INVALID_SOCKET;
 	ipc_pending_line = NULL;
+	ipc_last_frame = NULL;
 	ipc_thread = CreateThread(NULL, 0, sender_thread_proc, NULL, 0, NULL);
 	if (!ipc_thread) {
 		LeaveCriticalSection(&ipc_lock);
@@ -339,7 +361,7 @@ void spatial_ipc_init(void)
 	LeaveCriticalSection(&ipc_lock);
 }
 
-void spatial_ipc_publish(char *line)
+static void spatial_ipc_publish_internal(char *line, bool cache_as_last_frame)
 {
 	if (!line)
 		return;
@@ -348,20 +370,31 @@ void spatial_ipc_publish(char *line)
 		return;
 	}
 
+	char *cached = cache_as_last_frame ? dup_cstr(line) : NULL;
+
 	EnterCriticalSection(&ipc_lock);
 	if (!ipc_started || ipc_shutting_down) {
 		LeaveCriticalSection(&ipc_lock);
 		free(line);
+		free(cached);
 		return;
 	}
 	char *old = ipc_pending_line;
 	ipc_pending_line = line;
+	char *old_last = ipc_last_frame;
+	ipc_last_frame = cached;
 	bool wake = (ipc_sock != INVALID_SOCKET);
 	LeaveCriticalSection(&ipc_lock);
 
 	free(old);
+	free(old_last);
 	if (wake)
 		WakeAllConditionVariable(&ipc_cond);
+}
+
+void spatial_ipc_publish(char *line)
+{
+	spatial_ipc_publish_internal(line, true);
 }
 
 void spatial_ipc_clear(void)
@@ -369,9 +402,15 @@ void spatial_ipc_clear(void)
 	if (!ipc_lock_initialized)
 		return;
 	char *line = make_clear_line();
-	if (!line)
+	if (!line) {
+		EnterCriticalSection(&ipc_lock);
+		char *old_last = ipc_last_frame;
+		ipc_last_frame = NULL;
+		LeaveCriticalSection(&ipc_lock);
+		free(old_last);
 		return;
-	spatial_ipc_publish(line);
+	}
+	spatial_ipc_publish_internal(line, false);
 }
 
 void spatial_ipc_shutdown(void)
@@ -385,6 +424,8 @@ void spatial_ipc_shutdown(void)
 		return;
 	}
 
+	char *old_last = ipc_last_frame;
+	ipc_last_frame = NULL;
 	char *clear_line = make_clear_line();
 	if (clear_line) {
 		char *old = ipc_pending_line;
@@ -396,6 +437,7 @@ void spatial_ipc_shutdown(void)
 	HANDLE th = ipc_thread;
 	ipc_thread = NULL;
 	LeaveCriticalSection(&ipc_lock);
+	free(old_last);
 
 	WakeAllConditionVariable(&ipc_cond);
 
@@ -440,13 +482,16 @@ void spatial_ipc_shutdown(void)
 #define SPATIAL_IPC_SEND_TIMEOUT_MS 500
 
 static pthread_mutex_t ipc_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t ipc_cond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t ipc_cond;
+static bool ipc_cond_initialized;
+static bool ipc_cond_monotonic;
 static bool ipc_started;
 static bool ipc_shutting_down;
 static bool ipc_atexit_registered;
 static pthread_t ipc_thread;
 static int ipc_sock = -1;
 static char *ipc_pending_line;
+static char *ipc_last_frame;
 static int ipc_port = SPATIAL_IPC_DEFAULT_PORT;
 static _Atomic uint64_t ipc_seq = 0;
 
@@ -457,10 +502,10 @@ static uint64_t now_monotonic_ms(void)
 	return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 
-static struct timespec realtime_after_ms(uint64_t delay_ms)
+static struct timespec cond_deadline_after_ms(uint64_t delay_ms)
 {
 	struct timespec ts;
-	clock_gettime(CLOCK_REALTIME, &ts);
+	clock_gettime(ipc_cond_monotonic ? CLOCK_MONOTONIC : CLOCK_REALTIME, &ts);
 	ts.tv_sec += (time_t)(delay_ms / 1000ULL);
 	long add_ns = (long)((delay_ms % 1000ULL) * 1000000ULL);
 	ts.tv_nsec += add_ns;
@@ -628,7 +673,7 @@ static void *sender_thread_proc(void *arg)
 				uint64_t wait_ms = next_connect_ms - now;
 				if (wait_ms > SPATIAL_IPC_RECONNECT_MS)
 					wait_ms = SPATIAL_IPC_RECONNECT_MS;
-				struct timespec ts = realtime_after_ms(wait_ms);
+				struct timespec ts = cond_deadline_after_ms(wait_ms);
 				pthread_cond_timedwait(&ipc_cond, &ipc_lock, &ts);
 				pthread_mutex_unlock(&ipc_lock);
 				continue;
@@ -642,6 +687,9 @@ static void *sender_thread_proc(void *arg)
 			if (s >= 0) {
 				ipc_sock = s;
 				atomic_fetch_add(&ipc_connect_gen, 1);
+				if (!ipc_pending_line && ipc_last_frame) {
+					ipc_pending_line = dup_cstr(ipc_last_frame);
+				}
 			} else if (!ipc_shutting_down) {
 				next_connect_ms = now_monotonic_ms() + SPATIAL_IPC_RECONNECT_MS;
 			}
@@ -686,9 +734,12 @@ static void *sender_thread_proc(void *arg)
 		ipc_sock = -1;
 	}
 	char *leftover = ipc_pending_line;
+	char *last_copy = ipc_last_frame;
 	ipc_pending_line = NULL;
+	ipc_last_frame = NULL;
 	pthread_mutex_unlock(&ipc_lock);
 	free(leftover);
+	free(last_copy);
 	return NULL;
 }
 
@@ -699,6 +750,23 @@ void spatial_ipc_init(void)
 		pthread_mutex_unlock(&ipc_lock);
 		return;
 	}
+	if (!ipc_cond_initialized) {
+		pthread_condattr_t attr;
+		if (pthread_condattr_init(&attr) == 0) {
+			if (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 &&
+			    pthread_cond_init(&ipc_cond, &attr) == 0) {
+				ipc_cond_monotonic = true;
+			} else {
+				pthread_cond_init(&ipc_cond, NULL);
+				ipc_cond_monotonic = false;
+			}
+			pthread_condattr_destroy(&attr);
+		} else {
+			pthread_cond_init(&ipc_cond, NULL);
+			ipc_cond_monotonic = false;
+		}
+		ipc_cond_initialized = true;
+	}
 	if (!ipc_atexit_registered) {
 		atexit(spatial_ipc_shutdown);
 		ipc_atexit_registered = true;
@@ -707,39 +775,57 @@ void spatial_ipc_init(void)
 	ipc_shutting_down = false;
 	ipc_sock = -1;
 	ipc_pending_line = NULL;
+	ipc_last_frame = NULL;
 	if (pthread_create(&ipc_thread, NULL, sender_thread_proc, NULL) == 0) {
 		ipc_started = true;
 	}
 	pthread_mutex_unlock(&ipc_lock);
 }
 
-void spatial_ipc_publish(char *line)
+static void spatial_ipc_publish_internal(char *line, bool cache_as_last_frame)
 {
 	if (!line)
 		return;
+
+	char *cached = cache_as_last_frame ? dup_cstr(line) : NULL;
 
 	pthread_mutex_lock(&ipc_lock);
 	if (!ipc_started || ipc_shutting_down) {
 		pthread_mutex_unlock(&ipc_lock);
 		free(line);
+		free(cached);
 		return;
 	}
 	char *old = ipc_pending_line;
 	ipc_pending_line = line;
+	char *old_last = ipc_last_frame;
+	ipc_last_frame = cached;
 	bool wake = (ipc_sock >= 0);
 	pthread_mutex_unlock(&ipc_lock);
 
 	free(old);
+	free(old_last);
 	if (wake)
 		pthread_cond_broadcast(&ipc_cond);
+}
+
+void spatial_ipc_publish(char *line)
+{
+	spatial_ipc_publish_internal(line, true);
 }
 
 void spatial_ipc_clear(void)
 {
 	char *line = make_clear_line();
-	if (!line)
+	if (!line) {
+		pthread_mutex_lock(&ipc_lock);
+		char *old_last = ipc_last_frame;
+		ipc_last_frame = NULL;
+		pthread_mutex_unlock(&ipc_lock);
+		free(old_last);
 		return;
-	spatial_ipc_publish(line);
+	}
+	spatial_ipc_publish_internal(line, false);
 }
 
 void spatial_ipc_shutdown(void)
@@ -749,6 +835,8 @@ void spatial_ipc_shutdown(void)
 		pthread_mutex_unlock(&ipc_lock);
 		return;
 	}
+	char *old_last = ipc_last_frame;
+	ipc_last_frame = NULL;
 	char *clear_line = make_clear_line();
 	if (clear_line) {
 		char *old = ipc_pending_line;
@@ -759,6 +847,7 @@ void spatial_ipc_shutdown(void)
 	ipc_started = false;
 	pthread_t th = ipc_thread;
 	pthread_mutex_unlock(&ipc_lock);
+	free(old_last);
 
 	pthread_cond_broadcast(&ipc_cond);
 	pthread_join(th, NULL);
