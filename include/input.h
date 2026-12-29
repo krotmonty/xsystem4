@@ -156,4 +156,9 @@ void clear_editing_handler(void);
 void register_key_handler(void(*handler)(int));
 void clear_key_handler(void);
 
+void input_set_android_skip_toggle(bool enabled);
+void input_send_android_wheel(int delta);
+void input_send_android_right_click(bool pressed);
+void input_send_android_logical_click(int lx, int ly, bool pressed);
+
 #endif /* SYSTEM4_INPUT_H */

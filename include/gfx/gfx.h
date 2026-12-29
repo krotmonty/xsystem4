@@ -81,6 +81,10 @@ bool gfx_set_fullscreen(bool enable);
 bool gfx_is_fullscreen(void);
 void gfx_toggle_fullscreen(void);
 void gfx_update_screen_scale(void);
+void gfx_set_portrait_top_align(bool enable, int top_inset_px);
+bool gfx_get_portrait_top_align(void);
+int gfx_get_portrait_top_inset(void);
+bool gfx_get_viewport_metrics(int *vx, int *vy, int *vw, int *vh, int *lw, int *lh);
 void gfx_set_wait_vsync(bool wait);
 float gfx_get_frame_rate(void);
 

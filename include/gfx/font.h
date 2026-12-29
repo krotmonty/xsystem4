@@ -159,6 +159,8 @@ struct font_size *gfx_font_get_size(unsigned face, float size);
 enum font_weight gfx_int_to_font_weight(int weight);
 float _gfx_render_text(Texture *dst, char *msg, struct text_render_metrics *tm);
 
+typedef void (*gfx_text_layout_cb)(void *data, const char *ch, int len, float x, float w);
+float gfx_layout_text(struct text_style *ts, const char *msg, gfx_text_layout_cb cb, void *data);
 int gfx_render_text(Texture *dst, float x, int y, char *msg, struct text_style *ts, bool blend);
 float gfx_render_textf(Texture *dst, float x, int y, char *msg, struct text_style *ts, bool blend);
 void gfx_render_dash_text(Texture *dst, struct text_style *ts);

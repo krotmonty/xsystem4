@@ -81,13 +81,16 @@ void scene_render(void)
 		gfx_render_texture(&wp, &r);
 	}
 
+	textmap_begin();
 	struct sprite *sp;
 	TAILQ_FOREACH(sp, &sprite_list, entry) {
 		if (sp->render)
 			sp->render(sp);
 		else
 			WARNING("sprite in scene without render function");
+		textmap_collect(sp);
 	}
+	textmap_end();
 }
 
 int scene_set_wp(int cg_no) {

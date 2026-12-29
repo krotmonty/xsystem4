@@ -15,6 +15,7 @@
  * along with this program; if not, see <http://gnu.org/licenses/>.
  */
 
+#include <stdatomic.h>
 #include <SDL.h>
 #include "gfx/gl.h"
 #include <cglm/cglm.h>
@@ -71,6 +72,16 @@ static GLint max_texture_size;
 static SDL_Color clear_color = { 0, 0, 0, 255 };
 static float frame_rate;
 static bool wait_vsync = false;
+static _Atomic bool portrait_top_align = false;
+static _Atomic int portrait_top_inset = 0;
+static _Atomic bool viewport_scale_dirty = false;
+static _Atomic int cached_vx = 0;
+static _Atomic int cached_vy = 0;
+static _Atomic int cached_vw = 0;
+static _Atomic int cached_vh = 0;
+static _Atomic int cached_lw = 0;
+static _Atomic int cached_lh = 0;
+static _Atomic bool cached_viewport_valid = false;
 
 static GLchar *read_shader_file(const char *path)
 {
@@ -266,6 +277,7 @@ int gfx_init(void)
 #endif
 
 	SDL_GL_SetSwapInterval(wait_vsync ? 1 : 0);
+	atomic_store(&portrait_top_align, config.portrait_top_align);
 	gl_initialize();
 	gfx_draw_init();
 	gfx_set_window_logical_size(config.view_width, config.view_height);
@@ -339,10 +351,44 @@ void gfx_toggle_fullscreen(void)
 	gfx_set_fullscreen(!gfx_is_fullscreen());
 }
 
+void gfx_set_portrait_top_align(bool enable, int top_inset_px)
+{
+	atomic_store(&portrait_top_align, enable);
+	atomic_store(&portrait_top_inset, top_inset_px > 0 ? top_inset_px : 0);
+	atomic_store(&viewport_scale_dirty, true);
+}
+
+bool gfx_get_portrait_top_align(void)
+{
+	return atomic_load(&portrait_top_align);
+}
+
+int gfx_get_portrait_top_inset(void)
+{
+	return atomic_load(&portrait_top_inset);
+}
+
+bool gfx_get_viewport_metrics(int *vx, int *vy, int *vw, int *vh, int *lw, int *lh)
+{
+	if (!atomic_load(&cached_viewport_valid))
+		return false;
+	if (vx) *vx = atomic_load(&cached_vx);
+	if (vy) *vy = atomic_load(&cached_vy);
+	if (vw) *vw = atomic_load(&cached_vw);
+	if (vh) *vh = atomic_load(&cached_vh);
+	if (lw) *lw = atomic_load(&cached_lw);
+	if (lh) *lh = atomic_load(&cached_lh);
+	return true;
+}
+
 void gfx_update_screen_scale(void)
 {
 	int display_w, display_h;
 	SDL_GL_GetDrawableSize(sdl.window, &display_w, &display_h);
+	atomic_store(&viewport_scale_dirty, false);
+
+	if (display_w <= 0 || display_h <= 0 || sdl.w <= 0 || sdl.h <= 0)
+		return;
 
 	if (display_w * sdl.h == display_h * sdl.w) {
 		// The aspect ratios are the same, just scale appropriately.
@@ -350,24 +396,43 @@ void gfx_update_screen_scale(void)
 		sdl.viewport.y = 0;
 		sdl.viewport.w = display_w;
 		sdl.viewport.h = display_h;
-		return;
+	} else {
+		double logical_aspect = (double)sdl.w / sdl.h;
+		double display_aspect = (double)display_w / display_h;
+		if (logical_aspect > display_aspect) {
+			// letterbox (portrait / tall display)
+			sdl.viewport.w = display_w;
+			sdl.viewport.h = sdl.h * display_w / sdl.w;
+			sdl.viewport.x = 0;
+			if (gfx_get_portrait_top_align()) {
+				int top = gfx_get_portrait_top_inset();
+				int max_y = display_h - sdl.viewport.h;
+				if (max_y < 0)
+					max_y = 0;
+				if (top < 0)
+					top = 0;
+				if (top > max_y)
+					top = max_y;
+				sdl.viewport.y = top;
+			} else {
+				sdl.viewport.y = (display_h - sdl.viewport.h) / 2;
+			}
+		} else {
+			// pillarbox (side bars)
+			sdl.viewport.w = sdl.w * display_h / sdl.h;
+			sdl.viewport.h = display_h;
+			sdl.viewport.x = (display_w - sdl.viewport.w) / 2;
+			sdl.viewport.y = 0;
+		}
 	}
 
-	double logical_aspect = (double)sdl.w / sdl.h;
-	double display_aspect = (double)display_w / display_h;
-	if (logical_aspect > display_aspect) {
-		// letterbox
-		sdl.viewport.w = display_w;
-		sdl.viewport.h = sdl.h * display_w / sdl.w;
-		sdl.viewport.x = 0;
-		sdl.viewport.y = (display_h - sdl.viewport.h) / 2;
-	} else {
-		// pillarbox (side bars)
-		sdl.viewport.w = sdl.w * display_h / sdl.h;
-		sdl.viewport.h = display_h;
-		sdl.viewport.x = (display_w - sdl.viewport.w) / 2;
-		sdl.viewport.y = 0;
-	}
+	atomic_store(&cached_vx, sdl.viewport.x);
+	atomic_store(&cached_vy, sdl.viewport.y);
+	atomic_store(&cached_vw, sdl.viewport.w);
+	atomic_store(&cached_vh, sdl.viewport.h);
+	atomic_store(&cached_lw, sdl.w);
+	atomic_store(&cached_lh, sdl.h);
+	atomic_store(&cached_viewport_valid, true);
 }
 
 void gfx_set_wait_vsync(bool wait)
@@ -423,9 +488,19 @@ static void gfx_update_frame_rate_counter(void)
 
 void gfx_swap(void)
 {
+	if (atomic_load(&viewport_scale_dirty))
+		gfx_update_screen_scale();
+
+	int display_w = 0, display_h = 0;
+	SDL_GL_GetDrawableSize(sdl.window, &display_w, &display_h);
+	int gl_y = display_h - sdl.viewport.y - sdl.viewport.h;
+	if (gl_y < 0)
+		gl_y = 0;
+
 	glBindFramebuffer(GL_FRAMEBUFFER, 0);
-	glViewport(sdl.viewport.x, sdl.viewport.y, sdl.viewport.w, sdl.viewport.h);
+	glViewport(0, 0, display_w, display_h);
 	gfx_clear();
+	glViewport(sdl.viewport.x, gl_y, sdl.viewport.w, sdl.viewport.h);
 
 	static mat4 wv_transform = MAT4(
 		2,  0, 0, -1,

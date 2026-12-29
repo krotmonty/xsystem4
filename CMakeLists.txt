@@ -43,6 +43,7 @@ configure_file(src/version.h.in version.h)
 include_directories(${CMAKE_CURRENT_BINARY_DIR})
 
 target_sources(xsystem4 PRIVATE
+  src/android_bridge.c
   src/audio.c
   src/audio_meta.c
   src/audio_mixer.c
@@ -68,6 +69,7 @@ target_sources(xsystem4 PRIVATE
   src/savedata.c
   src/scene.c
   src/screenshot.c
+  src/spatial_ipc.c
   src/sprite.c
   src/swf.c
   src/system4.c

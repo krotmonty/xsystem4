@@ -15,7 +15,9 @@
  */
 
 #include <errno.h>
+#include <math.h>
 #include <stdlib.h>
+#include <string.h>
 #include <assert.h>
 
 #include "system4.h"
@@ -26,11 +28,14 @@
 
 #include "asset_manager.h"
 #include "audio.h"
+#include "cJSON.h"
 #include "input.h"
 #include "gfx/gfx.h"
 #include "gfx/font.h"
+#include "gfx/private.h"
 #include "json.h"
 #include "plugin.h"
+#include "spatial_ipc.h"
 #include "sprite.h"
 #include "vm.h"
 #include "vm/page.h"
@@ -54,6 +59,10 @@ void sprite_free(struct sact_sprite *sp)
 	scene_unregister_sprite(&sp->sp);
 	gfx_delete_texture(&sp->texture);
 	gfx_delete_texture(&sp->text.texture);
+	free(sp->text.glyphs);
+	sp->text.glyphs = NULL;
+	sp->text.nr_glyphs = 0;
+	sp->text.cap_glyphs = 0;
 	if (sp->plugin) {
 		if (sp->plugin->free)
 			sp->plugin->free(sp->plugin);
@@ -398,6 +407,67 @@ void sprite_set_text_pos(struct sact_sprite *sp, int x, int y)
 	sprite_dirty(sp);
 }
 
+struct glyph_record_ctx {
+	struct sact_sprite *sp;
+	float origin_x;
+	int y;
+	int h;
+};
+
+static void sprite_record_glyph(void *data, const char *ch, int len, float x, float w)
+{
+	struct glyph_record_ctx *ctx = data;
+	struct sact_sprite *sp = ctx->sp;
+	if (len <= 0 || len >= (int)sizeof(((struct sprite_glyph *)0)->ch))
+		return;
+	float gx = ctx->origin_x + x;
+
+	// A character drawn over an existing one replaces it.
+	for (int i = 0; i < sp->text.nr_glyphs; i++) {
+		struct sprite_glyph *g = &sp->text.glyphs[i];
+		if (g->y == ctx->y && fabsf(g->x - gx) < 0.5f) {
+			memmove(g, g + 1, (sp->text.nr_glyphs - i - 1) * sizeof(*g));
+			sp->text.nr_glyphs--;
+			break;
+		}
+	}
+
+	if (sp->text.nr_glyphs >= sp->text.cap_glyphs) {
+		int cap = sp->text.cap_glyphs ? sp->text.cap_glyphs * 2 : 64;
+		struct sprite_glyph *p = realloc(sp->text.glyphs, cap * sizeof(*p));
+		if (!p)
+			return;
+		sp->text.glyphs = p;
+		sp->text.cap_glyphs = cap;
+	}
+	struct sprite_glyph *g = &sp->text.glyphs[sp->text.nr_glyphs++];
+	memset(g->ch, 0, sizeof(g->ch));
+	memcpy(g->ch, ch, (size_t)len);
+	g->x = gx;
+	g->w = w;
+	g->y = ctx->y;
+	g->h = ctx->h;
+}
+
+static void sprite_clear_glyphs(struct sact_sprite *sp)
+{
+	free(sp->text.glyphs);
+	sp->text.glyphs = NULL;
+	sp->text.nr_glyphs = 0;
+	sp->text.cap_glyphs = 0;
+}
+
+void sprite_text_record(struct sact_sprite *sp, const char *text, struct text_style *ts, float x, int y)
+{
+	struct glyph_record_ctx ctx = {
+		.sp = sp,
+		.origin_x = x,
+		.y = y,
+		.h = (int)ts->size,
+	};
+	gfx_layout_text(ts, text, sprite_record_glyph, &ctx);
+}
+
 void sprite_text_draw(struct sact_sprite *sp, struct string *text, struct text_style *ts)
 {
 	if (!sp->text.texture.handle) {
@@ -405,6 +475,7 @@ void sprite_text_draw(struct sact_sprite *sp, struct string *text, struct text_s
 	}
 
 	ts->font_spacing = sp->text.char_space;
+	sprite_text_record(sp, text->text, ts, sp->text.pos.x, sp->text.pos.y);
 	sp->text.pos.x += gfx_render_text(&sp->text.texture, sp->text.pos.x, sp->text.pos.y, text->text, ts, false);
 	if (sp->text.current_line_height < ts->size)
 		sp->text.current_line_height = ts->size;
@@ -414,6 +485,7 @@ void sprite_text_draw(struct sact_sprite *sp, struct string *text, struct text_s
 void sprite_text_clear(struct sact_sprite *sp)
 {
 	gfx_delete_texture(&sp->text.texture);
+	sprite_clear_glyphs(sp);
 	sprite_dirty(sp);
 }
 
@@ -441,6 +513,15 @@ void sprite_text_copy(struct sact_sprite *dsp, struct sact_sprite *ssp)
 		gfx_init_texture_rgba(&dsp->text.texture, dsp->rect.w, dsp->rect.h, c);
 		gfx_copy(&dsp->text.texture, 0, 0, &ssp->text.texture, 0, 0, ssp->text.texture.w, ssp->text.texture.h);
 		gfx_copy_amap(&dsp->text.texture, 0, 0, &ssp->text.texture, 0, 0, ssp->text.texture.w, ssp->text.texture.h);
+	}
+	if (ssp->text.nr_glyphs) {
+		size_t size = (size_t)ssp->text.nr_glyphs * sizeof(struct sprite_glyph);
+		dsp->text.glyphs = malloc(size);
+		if (dsp->text.glyphs) {
+			memcpy(dsp->text.glyphs, ssp->text.glyphs, size);
+			dsp->text.nr_glyphs = ssp->text.nr_glyphs;
+			dsp->text.cap_glyphs = ssp->text.nr_glyphs;
+		}
 	}
 	dsp->text.home = ssp->text.home;
 	dsp->text.pos = ssp->text.pos;
@@ -499,3 +580,342 @@ void sprite_call_plugins(void)
 			sp->plugin->update(sp);
 	}
 }
+
+#if (defined(_WIN32) || defined(__ANDROID__)) && !defined(__EMSCRIPTEN__)
+
+#define SPATIAL_HASH_OFFSET 14695981039346656037ULL
+#define SPATIAL_HASH_PRIME 1099511628211ULL
+#define SPATIAL_IPC_MAX_LINE (256 * 1024)
+
+struct spatial_text_line {
+	int sprite_id;
+	float x, y, w;
+	int h;
+	struct sprite_glyph *glyphs;
+	int nr_glyphs;
+};
+
+struct spatial_utf8_buf {
+	char *data;
+	size_t len;
+	size_t cap;
+};
+
+static struct spatial_text_line *spatial_lines;
+static int spatial_nr_lines;
+static int spatial_cap_lines;
+static uint64_t spatial_hash;
+static bool spatial_collecting;
+static bool spatial_last_valid;
+static uint64_t spatial_last_hash;
+static bool spatial_sent_nonempty;
+
+static inline uint64_t spatial_hash_bytes(uint64_t h, const void *data, size_t len)
+{
+	const uint8_t *p = data;
+	for (size_t i = 0; i < len; i++) {
+		h ^= p[i];
+		h *= SPATIAL_HASH_PRIME;
+	}
+	return h;
+}
+
+static inline uint64_t spatial_hash_u32(uint64_t h, uint32_t v)
+{
+	return spatial_hash_bytes(h, &v, sizeof(v));
+}
+
+static inline uint64_t spatial_hash_f32(uint64_t h, float f)
+{
+	uint32_t u;
+	memcpy(&u, &f, sizeof(u));
+	return spatial_hash_u32(h, u);
+}
+
+static void spatial_add_line(Rectangle *r, struct sprite_glyph *first, int n, int sprite_id)
+{
+	if (spatial_nr_lines >= spatial_cap_lines) {
+		int cap = spatial_cap_lines ? spatial_cap_lines * 2 : 32;
+		struct spatial_text_line *p = realloc(spatial_lines, (size_t)cap * sizeof(*p));
+		if (!p)
+			return;
+		spatial_lines = p;
+		spatial_cap_lines = cap;
+	}
+
+	struct sprite_glyph *last = &first[n - 1];
+	float x = r->x + first->x;
+	float w = last->x + last->w - first->x;
+	float y = (float)(r->y + first->y);
+	int h = first->h;
+
+	struct spatial_text_line *line = &spatial_lines[spatial_nr_lines++];
+	line->sprite_id = sprite_id;
+	line->x = x;
+	line->y = y;
+	line->w = w;
+	line->h = h;
+	line->glyphs = first;
+	line->nr_glyphs = n;
+
+	uint64_t hv = spatial_hash;
+	hv = spatial_hash_u32(hv, (uint32_t)sprite_id);
+	hv = spatial_hash_u32(hv, (uint32_t)n);
+	hv = spatial_hash_f32(hv, x);
+	hv = spatial_hash_f32(hv, y);
+	hv = spatial_hash_f32(hv, w);
+	hv = spatial_hash_u32(hv, (uint32_t)h);
+	for (int i = 0; i < n; i++) {
+		struct sprite_glyph *g = &first[i];
+		hv = spatial_hash_bytes(hv, g->ch, sizeof(g->ch));
+		hv = spatial_hash_f32(hv, g->x);
+		hv = spatial_hash_f32(hv, g->w);
+		hv = spatial_hash_u32(hv, (uint32_t)g->y);
+		hv = spatial_hash_u32(hv, (uint32_t)g->h);
+	}
+	spatial_hash = hv;
+}
+
+void textmap_begin(void)
+{
+	spatial_collecting = true;
+	spatial_nr_lines = 0;
+	spatial_hash = SPATIAL_HASH_OFFSET;
+}
+
+void textmap_collect(struct sprite *_sp)
+{
+	if (!spatial_collecting || _sp->render != sprite_render)
+		return;
+	struct sact_sprite *sp = (struct sact_sprite *)_sp;
+	if (!sp->text.nr_glyphs || !sp->text.texture.handle || sp->blend_rate <= 0)
+		return;
+
+	Rectangle r = sp->rect;
+	if (sp->surface_area.x || sp->surface_area.y) {
+		r.x -= sp->surface_area.x;
+		r.y -= sp->surface_area.y;
+	}
+
+	struct sprite_glyph *g = sp->text.glyphs;
+	int start = 0;
+	for (int i = 1; i <= sp->text.nr_glyphs; i++) {
+		bool split = i == sp->text.nr_glyphs
+			|| g[i].y != g[i-1].y
+			|| fabsf(g[i].x - (g[i-1].x + g[i-1].w)) > 2.0f;
+		if (!split)
+			continue;
+		if (g[start].y < sp->text.texture.h && g[start].x < sp->text.texture.w)
+			spatial_add_line(&r, &g[start], i - start, _sp->id);
+		start = i;
+	}
+}
+
+static bool spatial_buf_append(struct spatial_utf8_buf *b, const char *s, size_t n)
+{
+	if (b->len + n + 1 > SPATIAL_IPC_MAX_LINE)
+		return false;
+	if (b->len + n + 1 > b->cap) {
+		size_t cap = b->cap ? b->cap : 128;
+		while (cap < b->len + n + 1)
+			cap *= 2;
+		char *p = realloc(b->data, cap);
+		if (!p)
+			return false;
+		b->data = p;
+		b->cap = cap;
+	}
+	memcpy(b->data + b->len, s, n);
+	b->len += n;
+	b->data[b->len] = '\0';
+	return true;
+}
+
+static int spatial_utf8_codepoints(const char *s)
+{
+	int count = 0;
+	for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+		if ((*p & 0xC0) != 0x80)
+			count++;
+	}
+	return count;
+}
+
+static cJSON *spatial_create_int_array(int n, const int *values)
+{
+	cJSON *arr = cJSON_CreateArray();
+	if (!arr)
+		return NULL;
+	for (int i = 0; i < n; i++)
+		cJSON_AddItemToArray(arr, cJSON_CreateNumber(values[i]));
+	return arr;
+}
+
+static cJSON *spatial_build_frame(int lw, int lh, int dw, int dh,
+				  int vx, int vy, int vw, int vh,
+				  int sx, int sy)
+{
+	cJSON *root = cJSON_CreateObject();
+	if (!root)
+		return NULL;
+	cJSON_AddNumberToObject(root, "v", 1);
+	cJSON_AddStringToObject(root, "type", "frame");
+	cJSON_AddStringToObject(root, "engine", "xsystem4");
+	if (config.game_name && config.game_name[0]) {
+		char *utf_game = sjis2utf(config.game_name, strlen(config.game_name));
+		if (utf_game) {
+			cJSON_AddStringToObject(root, "game", utf_game);
+			free(utf_game);
+		}
+	}
+	cJSON_AddNumberToObject(root, "pid", spatial_ipc_pid());
+	char hwnd[32];
+	snprintf(hwnd, sizeof(hwnd), "0x%08llX", (unsigned long long)spatial_ipc_hwnd());
+	cJSON_AddStringToObject(root, "hwnd", hwnd);
+	cJSON_AddNumberToObject(root, "seq", (double)spatial_ipc_next_seq());
+
+	int logical[2] = { lw, lh };
+	int drawable[2] = { dw, dh };
+	int viewport[4] = { vx, vy, vw, vh };
+	int surface_origin[2] = { sx, sy };
+	cJSON_AddItemToObject(root, "logical", spatial_create_int_array(2, logical));
+	cJSON_AddItemToObject(root, "drawable", spatial_create_int_array(2, drawable));
+	cJSON_AddItemToObject(root, "viewport", spatial_create_int_array(4, viewport));
+	cJSON_AddItemToObject(root, "surfaceOrigin", spatial_create_int_array(2, surface_origin));
+
+	cJSON *lines = cJSON_CreateArray();
+	for (int i = 0; i < spatial_nr_lines; i++) {
+		struct spatial_text_line *line = &spatial_lines[i];
+		struct spatial_utf8_buf buf = { 0 };
+		cJSON *adv = cJSON_CreateArray();
+		bool ok = true;
+		for (int k = 0; k < line->nr_glyphs; k++) {
+			struct sprite_glyph *g = &line->glyphs[k];
+			size_t chlen = strnlen(g->ch, sizeof(g->ch));
+			if (!chlen)
+				continue;
+			char *utf = sjis2utf(g->ch, chlen);
+			if (!utf)
+				continue;
+			if (utf[0]) {
+				int cp = spatial_utf8_codepoints(utf);
+				if (cp > 0) {
+					if (!spatial_buf_append(&buf, utf, strlen(utf))) {
+						ok = false;
+						free(utf);
+						break;
+					}
+					double width = (double)g->w / cp;
+					for (int j = 0; j < cp; j++)
+						cJSON_AddItemToArray(adv, cJSON_CreateNumber(width));
+				}
+			}
+			free(utf);
+		}
+		if (!ok || buf.len == 0) {
+			free(buf.data);
+			cJSON_Delete(adv);
+			continue;
+		}
+
+		cJSON *line_obj = cJSON_CreateObject();
+		cJSON_AddNumberToObject(line_obj, "id", line->sprite_id);
+		cJSON *box = cJSON_CreateArray();
+		cJSON_AddItemToArray(box, cJSON_CreateNumber(roundf(line->x * 10.0f) / 10.0f));
+		cJSON_AddItemToArray(box, cJSON_CreateNumber(roundf(line->y * 10.0f) / 10.0f));
+		cJSON_AddItemToArray(box, cJSON_CreateNumber(roundf(line->w * 10.0f) / 10.0f));
+		cJSON_AddItemToArray(box, cJSON_CreateNumber(line->h));
+		cJSON_AddItemToObject(line_obj, "box", box);
+		cJSON_AddStringToObject(line_obj, "text", buf.data);
+		cJSON_AddItemToObject(line_obj, "adv", adv);
+		cJSON_AddItemToArray(lines, line_obj);
+		free(buf.data);
+	}
+	cJSON_AddItemToObject(root, "lines", lines);
+	return root;
+}
+
+void textmap_invalidate(void)
+{
+	spatial_last_valid = false;
+}
+
+void textmap_end(void)
+{
+	if (!spatial_collecting)
+		return;
+	spatial_collecting = false;
+
+	int lw = sdl.w ? sdl.w : config.view_width;
+	int lh = sdl.h ? sdl.h : config.view_height;
+	int dw = 0, dh = 0;
+	if (sdl.window)
+		SDL_GL_GetDrawableSize(sdl.window, &dw, &dh);
+	int vx = sdl.viewport.x;
+	int vy = sdl.viewport.y;
+	int vw = sdl.viewport.w;
+	int vh = sdl.viewport.h;
+	int sx = 0, sy = 0;
+	spatial_ipc_get_surface_origin(&sx, &sy);
+
+	uint64_t fp = spatial_hash;
+	fp = spatial_hash_u32(fp, (uint32_t)spatial_nr_lines);
+	fp = spatial_hash_u32(fp, (uint32_t)lw);
+	fp = spatial_hash_u32(fp, (uint32_t)lh);
+	fp = spatial_hash_u32(fp, (uint32_t)dw);
+	fp = spatial_hash_u32(fp, (uint32_t)dh);
+	fp = spatial_hash_u32(fp, (uint32_t)vx);
+	fp = spatial_hash_u32(fp, (uint32_t)vy);
+	fp = spatial_hash_u32(fp, (uint32_t)vw);
+	fp = spatial_hash_u32(fp, (uint32_t)vh);
+	fp = spatial_hash_u32(fp, (uint32_t)sx);
+	fp = spatial_hash_u32(fp, (uint32_t)sy);
+
+	if (spatial_last_valid && fp == spatial_last_hash)
+		return;
+	spatial_last_valid = true;
+	spatial_last_hash = fp;
+
+	if (spatial_nr_lines == 0) {
+		if (spatial_sent_nonempty) {
+			spatial_ipc_clear();
+			spatial_sent_nonempty = false;
+		}
+		return;
+	}
+
+	cJSON *root = spatial_build_frame(lw, lh, dw, dh, vx, vy, vw, vh, sx, sy);
+	if (!root)
+		return;
+	char *json = cJSON_PrintUnformatted(root);
+	cJSON_Delete(root);
+	if (!json)
+		return;
+
+	size_t len = strlen(json);
+	if (len + 1 > SPATIAL_IPC_MAX_LINE) {
+		free(json);
+		return;
+	}
+	char *ndjson = malloc(len + 2);
+	if (!ndjson) {
+		free(json);
+		return;
+	}
+	memcpy(ndjson, json, len);
+	ndjson[len] = '\n';
+	ndjson[len + 1] = '\0';
+	free(json);
+
+	spatial_ipc_publish(ndjson);
+	spatial_sent_nonempty = true;
+}
+
+#else
+
+void textmap_begin(void) {}
+void textmap_collect(struct sprite *sp) {}
+void textmap_end(void) {}
+void textmap_invalidate(void) {}
+
+#endif

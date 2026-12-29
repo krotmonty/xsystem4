@@ -61,6 +61,11 @@ void scene_print(void);
 cJSON *scene_to_json(bool verbose);
 struct sprite *scene_get(int id);
 
+void textmap_begin(void);
+void textmap_collect(struct sprite *sp);
+void textmap_end(void);
+void textmap_invalidate(void);
+
 static inline void scene_sprite_dirty(struct sprite *sp)
 {
 	if (!sp)

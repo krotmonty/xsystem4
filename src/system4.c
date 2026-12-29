@@ -39,6 +39,7 @@
 #include "debugger.h"
 #include "gfx/gfx.h"
 #include "gfx/font.h"
+#include "spatial_ipc.h"
 #include "vm.h"
 
 #include "version.h"
@@ -61,11 +62,13 @@ struct config config = {
 	.default_volume = 100,
 	.joypad = false,
 	.echo = false,
+	.portrait_top_align = false,
 	.text_x_scale = 1.0,
 	.manual_text_x_scale = false,
 	.proportional_text = false,
 	.save_format = SAVE_FORMAT_RSM,
 	.msgskip_delay = 0,
+	.spatial_port = 18767,
 
 	.bgi_path = NULL,
 	.wai_path = NULL,
@@ -235,6 +238,15 @@ static void read_user_config_file(const char *path, const char *basedir)
 			if (!set_encoding(ini_string(&ini[i])->text)) {
 				WARNING("Invalid value for encoding in config: \"%s\"",
 						ini_string(&ini[i])->text);
+			}
+		} else if (!strcmp(ini[i].name->text, "portrait-top")) {
+			config.portrait_top_align = ini_boolean(&ini[i]);
+		} else if (!strcmp(ini[i].name->text, "spatial-port")) {
+			int port = ini_integer(&ini[i]);
+			if (port > 0 && port <= 65535) {
+				config.spatial_port = port;
+			} else {
+				WARNING("Invalid value for spatial-port in config: \"%d\"", port);
 			}
 		}
 		ini_free_entry(&ini[i]);
@@ -438,6 +450,8 @@ enum {
 	LOPT_MSGSKIP_DELAY,
 	LOPT_SAVE_FOLDER,
 	LOPT_SAVE_FORMAT,
+	LOPT_PORTRAIT_TOP,
+	LOPT_SPATIAL_PORT,
 #ifdef DEBUGGER_ENABLED
 	LOPT_NODEBUG,
 	LOPT_DEBUG,
@@ -483,6 +497,8 @@ int main(int argc, char *argv[])
 			{ "msgskip-delay", required_argument, 0, LOPT_MSGSKIP_DELAY },
 			{ "save-folder",   required_argument, 0, LOPT_SAVE_FOLDER },
 			{ "save-format",   required_argument, 0, LOPT_SAVE_FORMAT },
+			{ "portrait-top",  no_argument,       0, LOPT_PORTRAIT_TOP },
+			{ "spatial-port",  required_argument, 0, LOPT_SPATIAL_PORT },
 #ifdef DEBUGGER_ENABLED
 			{ "nodebug",       no_argument,       0, LOPT_NODEBUG },
 			{ "debug",         no_argument,       0, LOPT_DEBUG },
@@ -560,6 +576,18 @@ int main(int argc, char *argv[])
 				WARNING("Invalid value for --save-format option: \"%s\"", optarg);
 			}
 			break;
+		case LOPT_PORTRAIT_TOP:
+			config.portrait_top_align = true;
+			break;
+		case LOPT_SPATIAL_PORT: {
+			int port = atoi(optarg);
+			if (port > 0 && port <= 65535) {
+				config.spatial_port = port;
+			} else {
+				WARNING("Invalid value for --spatial-port option: \"%s\"", optarg);
+			}
+			break;
+		}
 #ifdef DEBUGGER_ENABLED
 		case LOPT_NODEBUG:
 			dbg_enabled = false;
@@ -646,5 +674,6 @@ int main(int argc, char *argv[])
 		set_msgskip_delay(ain, config.msgskip_delay);
 	asset_manager_init();
 	dbg_init(debug_info_path);
+	spatial_ipc_init();
 	sys_exit(vm_execute_ain(ain));
 }

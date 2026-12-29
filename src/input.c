@@ -14,6 +14,7 @@
  * along with this program; if not, see <http://gnu.org/licenses/>.
  */
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <time.h>
 #include <SDL.h>
@@ -23,6 +24,7 @@
 #include "gfx/private.h"
 #include "input.h"
 #include "scene.h"
+#include "spatial_ipc.h"
 #include "vm.h"
 #include "xsystem4.h"
 #include "debugger.h"
@@ -195,6 +197,53 @@ static SDL_FRect long_touch_finger_rect;
 static float scroll_gesture_y;
 #define SCROLL_GESTURE_SENSITIVITY 0.02f  // 2% of screen height
 
+static _Atomic bool android_skip_toggle = false;
+static _Atomic bool android_logical_click_active = false;
+static _Atomic bool android_logical_click_release_pending = false;
+static _Atomic int android_logical_click_x = 0;
+static _Atomic int android_logical_click_y = 0;
+
+void input_set_android_skip_toggle(bool enabled)
+{
+	atomic_store(&android_skip_toggle, enabled);
+}
+
+void input_send_android_wheel(int delta)
+{
+	if (!delta)
+		return;
+	SDL_Event ev;
+	SDL_zero(ev);
+	ev.type = SDL_MOUSEWHEEL;
+	ev.wheel.y = delta;
+	SDL_PushEvent(&ev);
+}
+
+void input_send_android_right_click(bool pressed)
+{
+	SDL_Event ev;
+	SDL_zero(ev);
+	ev.type = pressed ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
+	ev.button.which = 0;
+	ev.button.button = SDL_BUTTON_RIGHT;
+	ev.button.state = pressed ? SDL_PRESSED : SDL_RELEASED;
+	ev.button.clicks = 1;
+	SDL_PushEvent(&ev);
+}
+
+void input_send_android_logical_click(int lx, int ly, bool pressed)
+{
+	if (pressed) {
+		atomic_store(&android_logical_click_x, lx);
+		atomic_store(&android_logical_click_y, ly);
+		atomic_store(&android_logical_click_release_pending, false);
+		atomic_store(&android_logical_click_active, true);
+	} else {
+		atomic_store(&android_logical_click_active, false);
+		atomic_store(&android_logical_click_release_pending, true);
+	}
+}
+
 static enum sact_keycode sdl_to_sact_button(int button)
 {
 	switch (button) {
@@ -210,6 +259,12 @@ bool key_is_down(enum sact_keycode code)
 	if (code < 0 || code >= VK_NR_KEYCODES) {
 		return false;
 	}
+	if (code == VK_CONTROL && atomic_load(&android_skip_toggle)) {
+		return true;
+	}
+	if (code == VK_LBUTTON && atomic_load(&android_logical_click_active)) {
+		return true;
+	}
 	return key_state[code];
 }
 
@@ -224,9 +279,19 @@ void key_clear_flag(bool no_ctrl)
 
 void mouse_get_pos(int *x, int *y)
 {
+	if (atomic_load(&android_logical_click_active)) {
+		*x = atomic_load(&android_logical_click_x);
+		*y = atomic_load(&android_logical_click_y);
+		return;
+	}
 	int wx, wy;
 	SDL_PumpEvents();
 	SDL_GetMouseState(&wx, &wy);
+	if (sdl.viewport.w <= 0 || sdl.viewport.h <= 0) {
+		*x = 0;
+		*y = 0;
+		return;
+	}
 	*x = (wx - sdl.viewport.x) * sdl.w / sdl.viewport.w;
 	*y = (wy - sdl.viewport.y) * sdl.h / sdl.viewport.h;
 }
@@ -559,6 +624,12 @@ static void fire_deferred_events(void)
 {
 	uint32_t now = SDL_GetTicks();
 
+	if (atomic_load(&android_logical_click_active)) {
+		key_state[VK_LBUTTON] = true;
+	} else if (atomic_exchange(&android_logical_click_release_pending, false)) {
+		key_state[VK_LBUTTON] = false;
+	}
+
 	// Flush the deferred mouse button event if it's older than 50ms.
 	if (deferred_synthetic_mouse_event.timestamp &&
 		deferred_synthetic_mouse_event.timestamp + SYNTHETIC_MOUSE_EVENT_DELAY < now) {
@@ -606,6 +677,7 @@ static void handle_window_event(SDL_Event *e)
 		break;
 	case SDL_WINDOWEVENT_FOCUS_GAINED:
 		keyboard_focus = true;
+		textmap_invalidate();
 		break;
 	case SDL_WINDOWEVENT_FOCUS_LOST:
 		keyboard_focus = false;
@@ -613,6 +685,9 @@ static void handle_window_event(SDL_Event *e)
 	case SDL_WINDOWEVENT_SIZE_CHANGED:
 		gfx_update_screen_scale();
 		gfx_swap();
+		break;
+	case SDL_WINDOWEVENT_MINIMIZED:
+		spatial_ipc_clear();
 		break;
 	}
 }
@@ -645,7 +720,12 @@ void handle_events(void)
 		case SDL_WINDOWEVENT:
 			handle_window_event(&e);
 			break;
+		case SDL_APP_WILLENTERBACKGROUND:
+			spatial_ipc_clear();
+			textmap_invalidate();
+			break;
 		case SDL_APP_DIDENTERFOREGROUND:
+			textmap_invalidate();
 			gfx_swap();
 			break;
 		case SDL_KEYDOWN:
