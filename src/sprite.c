@@ -422,13 +422,17 @@ static void sprite_record_glyph(void *data, const char *ch, int len, float x, fl
 		return;
 	float gx = ctx->origin_x + x;
 
-	// A character drawn over an existing one replaces it.
+	// A character drawn over an existing one replaces it in place to preserve ordering.
 	for (int i = 0; i < sp->text.nr_glyphs; i++) {
 		struct sprite_glyph *g = &sp->text.glyphs[i];
 		if (g->y == ctx->y && fabsf(g->x - gx) < 0.5f) {
-			memmove(g, g + 1, (sp->text.nr_glyphs - i - 1) * sizeof(*g));
-			sp->text.nr_glyphs--;
-			break;
+			memset(g->ch, 0, sizeof(g->ch));
+			memcpy(g->ch, ch, (size_t)len);
+			g->x = gx;
+			g->w = w;
+			g->y = ctx->y;
+			g->h = ctx->h;
+			return;
 		}
 	}
 
@@ -591,7 +595,7 @@ struct spatial_text_line {
 	int sprite_id;
 	float x, y, w;
 	int h;
-	struct sprite_glyph *glyphs;
+	int glyph_offset;
 	int nr_glyphs;
 };
 
@@ -604,6 +608,9 @@ struct spatial_utf8_buf {
 static struct spatial_text_line *spatial_lines;
 static int spatial_nr_lines;
 static int spatial_cap_lines;
+static struct sprite_glyph *spatial_glyph_pool;
+static int spatial_nr_glyphs;
+static int spatial_cap_glyphs;
 static uint64_t spatial_hash;
 static bool spatial_collecting;
 static bool spatial_last_valid;
@@ -642,6 +649,20 @@ static void spatial_add_line(Rectangle *r, struct sprite_glyph *first, int n, in
 		spatial_lines = p;
 		spatial_cap_lines = cap;
 	}
+	if (spatial_nr_glyphs + n > spatial_cap_glyphs) {
+		int cap = spatial_cap_glyphs ? spatial_cap_glyphs * 2 : 256;
+		while (cap < spatial_nr_glyphs + n)
+			cap *= 2;
+		struct sprite_glyph *gp = realloc(spatial_glyph_pool, (size_t)cap * sizeof(*gp));
+		if (!gp)
+			return;
+		spatial_glyph_pool = gp;
+		spatial_cap_glyphs = cap;
+	}
+
+	int glyph_offset = spatial_nr_glyphs;
+	memcpy(&spatial_glyph_pool[glyph_offset], first, (size_t)n * sizeof(*first));
+	spatial_nr_glyphs += n;
 
 	struct sprite_glyph *last = &first[n - 1];
 	float x = r->x + first->x;
@@ -655,7 +676,7 @@ static void spatial_add_line(Rectangle *r, struct sprite_glyph *first, int n, in
 	line->y = y;
 	line->w = w;
 	line->h = h;
-	line->glyphs = first;
+	line->glyph_offset = glyph_offset;
 	line->nr_glyphs = n;
 
 	uint64_t hv = spatial_hash;
@@ -680,6 +701,7 @@ void textmap_begin(void)
 {
 	spatial_collecting = true;
 	spatial_nr_lines = 0;
+	spatial_nr_glyphs = 0;
 	spatial_hash = SPATIAL_HASH_OFFSET;
 }
 
@@ -789,8 +811,9 @@ static cJSON *spatial_build_frame(int lw, int lh, int dw, int dh,
 		struct spatial_utf8_buf buf = { 0 };
 		cJSON *adv = cJSON_CreateArray();
 		bool ok = true;
+		struct sprite_glyph *line_glyphs = &spatial_glyph_pool[line->glyph_offset];
 		for (int k = 0; k < line->nr_glyphs; k++) {
-			struct sprite_glyph *g = &line->glyphs[k];
+			struct sprite_glyph *g = &line_glyphs[k];
 			size_t chlen = strnlen(g->ch, sizeof(g->ch));
 			if (!chlen)
 				continue;
@@ -857,6 +880,7 @@ void textmap_end(void)
 	int vh = sdl.viewport.h;
 	int sx = 0, sy = 0;
 	spatial_ipc_get_surface_origin(&sx, &sy);
+	uint64_t conn_gen = spatial_ipc_connect_gen();
 
 	uint64_t fp = spatial_hash;
 	fp = spatial_hash_u32(fp, (uint32_t)spatial_nr_lines);
@@ -870,6 +894,7 @@ void textmap_end(void)
 	fp = spatial_hash_u32(fp, (uint32_t)vh);
 	fp = spatial_hash_u32(fp, (uint32_t)sx);
 	fp = spatial_hash_u32(fp, (uint32_t)sy);
+	fp = spatial_hash_bytes(fp, &conn_gen, sizeof(conn_gen));
 
 	if (spatial_last_valid && fp == spatial_last_hash)
 		return;

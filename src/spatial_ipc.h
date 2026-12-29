@@ -10,6 +10,7 @@ void spatial_ipc_clear(void);
 void spatial_ipc_shutdown(void);
 
 uint64_t spatial_ipc_next_seq(void);
+uint64_t spatial_ipc_connect_gen(void);
 int spatial_ipc_pid(void);
 uint64_t spatial_ipc_hwnd(void);
 

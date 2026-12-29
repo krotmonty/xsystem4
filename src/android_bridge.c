@@ -70,6 +70,15 @@ Java_io_github_kichikuou_xsystem4_XSystem4Native_nativeSpatialClear(
 	spatial_ipc_clear();
 }
 
+JNIEXPORT void JNICALL
+Java_io_github_kichikuou_xsystem4_XSystem4Native_nativeSpatialShutdown(
+	JNIEnv *env, jclass clazz)
+{
+	(void)env;
+	(void)clazz;
+	spatial_ipc_shutdown();
+}
+
 JNIEXPORT jboolean JNICALL
 Java_io_github_kichikuou_xsystem4_XSystem4Native_nativeGetViewport(
 	JNIEnv *env, jclass clazz, jintArray out_array)

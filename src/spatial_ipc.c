@@ -9,6 +9,12 @@
 
 static _Atomic int ipc_surface_origin_x = 0;
 static _Atomic int ipc_surface_origin_y = 0;
+static _Atomic uint64_t ipc_connect_gen = 0;
+
+uint64_t spatial_ipc_connect_gen(void)
+{
+	return atomic_load(&ipc_connect_gen);
+}
 
 void spatial_ipc_set_surface_origin(int x, int y)
 {
@@ -242,6 +248,7 @@ static DWORD WINAPI sender_thread_proc(LPVOID arg)
 			EnterCriticalSection(&ipc_lock);
 			if (s != INVALID_SOCKET) {
 				ipc_sock = s;
+				atomic_fetch_add(&ipc_connect_gen, 1);
 			} else if (!ipc_shutting_down) {
 				next_connect_ms = now_ms() + SPATIAL_IPC_RECONNECT_MS;
 			}
@@ -634,6 +641,7 @@ static void *sender_thread_proc(void *arg)
 			pthread_mutex_lock(&ipc_lock);
 			if (s >= 0) {
 				ipc_sock = s;
+				atomic_fetch_add(&ipc_connect_gen, 1);
 			} else if (!ipc_shutting_down) {
 				next_connect_ms = now_monotonic_ms() + SPATIAL_IPC_RECONNECT_MS;
 			}
